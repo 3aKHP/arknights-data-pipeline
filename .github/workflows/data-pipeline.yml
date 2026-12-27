@@ -2,7 +2,7 @@ name: Data Pipeline
 
 on:
   schedule:
-    - cron: '0 */2 * * *'
+    - cron: '17 */2 * * *'
   workflow_dispatch:
     inputs:
       compiler_ref:
@@ -55,13 +55,35 @@ jobs:
       - name: Run pipeline unit tests
         run: uv run pytest tests -q
 
+      - name: Cache flatc binary
+        id: cache-flatc
+        uses: actions/cache@v6
+        with:
+          path: ~/.local/cache/flatc
+          key: flatc-${{ runner.os }}-${{ runner.arch }}-b5adf3dbc4867a3f08acf6e30f32671f114d189093da07453ff2764c6acdd925
+
       - name: Setup flatc
         run: |
-          curl -fsSL -o flatc \
-            https://raw.githubusercontent.com/MooncellWiki/torappu/37e645f4528248b639b63c35dbb63ee7ae64a315/bin/flatc
-          test -s flatc
-          echo "b5adf3dbc4867a3f08acf6e30f32671f114d189093da07453ff2764c6acdd925  flatc" | sha256sum -c -
-          chmod +x flatc && sudo mv flatc /usr/local/bin/flatc
+          set -euo pipefail
+          FLATC_SHA256="b5adf3dbc4867a3f08acf6e30f32671f114d189093da07453ff2764c6acdd925"
+          CACHE_DIR="$HOME/.local/cache/flatc"
+          CACHE_BIN="$CACHE_DIR/flatc"
+          mkdir -p "$CACHE_DIR"
+          if [ ! -s "$CACHE_BIN" ] || ! echo "$FLATC_SHA256  $CACHE_BIN" | sha256sum -c - >/dev/null 2>&1; then
+            curl -fsSL \
+              --retry 5 \
+              --retry-all-errors \
+              --retry-delay 2 \
+              --connect-timeout 15 \
+              --max-time 60 \
+              -o "$CACHE_BIN.tmp" \
+              https://raw.githubusercontent.com/MooncellWiki/torappu/37e645f4528248b639b63c35dbb63ee7ae64a315/bin/flatc
+            test -s "$CACHE_BIN.tmp"
+            echo "$FLATC_SHA256  $CACHE_BIN.tmp" | sha256sum -c -
+            mv "$CACHE_BIN.tmp" "$CACHE_BIN"
+          fi
+          echo "$FLATC_SHA256  $CACHE_BIN" | sha256sum -c -
+          sudo install -m 0755 "$CACHE_BIN" /usr/local/bin/flatc
 
       - name: Run JSON pipeline
         env:
@@ -162,7 +184,7 @@ jobs:
 
       - name: Upload image diagnostics
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: image-diagnostics
           path: |
