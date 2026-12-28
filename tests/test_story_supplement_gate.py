@@ -9,6 +9,7 @@ from akdp.story_supplement import (
     iter_supplement_refs,
 )
 from akdp.validate import validate_candidate
+from test_core import _MIN_ACTIVITY_TABLE
 from test_story_supplement import _mk_zh, _write
 
 
@@ -16,6 +17,7 @@ def _mk_validate_tree(tmp_path: Path, *, with_supplement: bool) -> Path:
     """Minimal candidate tree passing gates 1-5, with story fixtures."""
     cand = tmp_path / "cand"
     zh = _mk_zh(cand, with_supplement=with_supplement)
+    _write(zh, "gamedata/excel/activity_table.json", _MIN_ACTIVITY_TABLE)
     _write(zh, "gamedata/excel/character_table.json",
            {"char_002_amiya": {"name": "阿米娅", "rarity": "TIER_5"}})
     for name in ("handbook_info_table", "charword_table", "enemy_handbook_table",

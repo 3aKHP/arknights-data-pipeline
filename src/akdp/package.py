@@ -5,8 +5,11 @@ from __future__ import annotations
 import hashlib
 import json
 import shutil
+import sqlite3
 import subprocess
 import zipfile
+import zlib
+from contextlib import closing
 from pathlib import Path
 
 from . import __version__, contract
@@ -39,6 +42,31 @@ def _sha256(path: Path) -> str:
         for chunk in iter(lambda: f.read(1 << 20), b""):
             h.update(chunk)
     return h.hexdigest()
+
+
+def _verify_stronghold(candidate: Path, dist: Path) -> None:
+    member = f"zh_CN/{contract.STRONGHOLD_ARCHIVE_REL}"
+    path = candidate / member
+    if not path.exists():
+        return
+    expected = _sha256(path)
+    for asset in (contract.EXCEL_ASSET, contract.STORY_ASSET):
+        with zipfile.ZipFile(dist / asset) as archive:
+            if (archive.namelist().count(member) != 1
+                    or hashlib.sha256(archive.read(member)).hexdigest() != expected):
+                raise ValueError(f"Stronghold archive missing or mismatched in {asset}")
+
+    database = (dist / contract.SQLITE_DATABASE).resolve()
+    excel = contract.STRONGHOLD_ARCHIVE_REL.removeprefix("gamedata/excel/")
+    with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True)) as db:
+        for namespace, key in (("original", member), ("excel", excel), ("story", member)):
+            row = db.execute(
+                "SELECT s.sha256,b.raw_len,b.body FROM sources s JOIN source_blobs b USING(sha256) "
+                "WHERE s.namespace=? AND s.path=?", (namespace, key),
+            ).fetchone()
+            if (row is None or row[0] != expected or row[1] != path.stat().st_size
+                    or hashlib.sha256(zlib.decompress(row[2])).hexdigest() != expected):
+                raise ValueError(f"Stronghold archive missing or mismatched in SQLite {namespace}")
 
 
 def _git_provenance() -> dict[str, object]:
@@ -158,6 +186,7 @@ def package_candidate(
                 _write_deterministic(zf, p, f"zh_CN/{name}")
 
     sqlite = build_sqlite(candidate, dist, source_info=source_info, revision=revision, compiler=sqlite_compiler)
+    _verify_stronghold(candidate, dist)
     assets[contract.SQLITE_ASSET] = dist / contract.SQLITE_ASSET
 
     manifest = {

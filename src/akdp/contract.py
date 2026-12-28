@@ -7,6 +7,7 @@ Keep in sync with:
 
 #: excel files PRTS-MCP requires under zh_CN/gamedata/excel/
 REQUIRED_EXCEL_FILES = [
+    "activity_table.json",
     "character_table.json",
     "handbook_info_table.json",
     "charword_table.json",
@@ -23,6 +24,9 @@ REQUIRED_EXCEL_FILES = [
     "skin_table.json",
     "skill_table.json",
 ]
+
+RESERVED_EXCEL_PREFIX = "_akdp"
+STRONGHOLD_ARCHIVE_REL = "gamedata/excel/_akdp/stronghold_protocol.json"
 
 #: files PRTS-MCP requires under zh_CN/gamedata/levels/
 REQUIRED_LEVELS_FILES = [

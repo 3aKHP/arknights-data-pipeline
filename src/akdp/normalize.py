@@ -12,6 +12,8 @@ import fnmatch
 import shutil
 from pathlib import Path
 
+from .contract import RESERVED_EXCEL_PREFIX
+
 #: paths under gamedata/ excluded from the normalized tree (glob patterns)
 EXCLUSIONS: list[str] = []
 POLICY_VERSION = "akdp-normalization/v1"
@@ -27,11 +29,21 @@ def policy_manifest() -> dict:
     }
 
 
+def reject_reserved_excel(root: Path) -> None:
+    """Check both gamedata-relative and server-relative extraction layouts."""
+    for prefix in ("excel", "gamedata/excel", "zh_CN/gamedata/excel"):
+        reserved = root / prefix / RESERVED_EXCEL_PREFIX
+        if reserved.exists() or reserved.is_symlink():
+            raise ValueError(f"reserved producer path in extraction: {reserved}")
+
+
 def normalize_extraction(extract_root: Path, out_root: Path, *, server: str = "cn") -> Path:
     """Copy `<extract_root>/<server>/gamedata` into `<out_root>/zh_CN/gamedata`.
 
     Returns the normalized server root (`<out_root>/zh_CN`).
     """
+    reject_reserved_excel(extract_root)
+    reject_reserved_excel(extract_root / server)
     src = extract_root / server / "gamedata"
     if not src.is_dir():
         raise FileNotFoundError(f"no gamedata in extraction: {src}")

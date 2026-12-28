@@ -15,6 +15,8 @@ import shutil
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from .normalize import reject_reserved_excel
+
 
 @dataclass
 class MergeStats:
@@ -52,6 +54,7 @@ def _same_file(a: Path, b: Path) -> bool:
 
 def merge_trees(baseline: Path, extraction: Path, candidate: Path) -> MergeStats:
     """Overlay `extraction` onto `baseline`, writing the result to `candidate`."""
+    reject_reserved_excel(extraction)
     stats = MergeStats()
     if candidate.exists():
         shutil.rmtree(candidate)

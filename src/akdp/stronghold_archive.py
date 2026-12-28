@@ -1,0 +1,435 @@
+"""Accumulate retired Stronghold seasons and versions alongside the live table."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+import tempfile
+import zipfile
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+
+from . import contract
+
+SCHEMA_VERSION = "prts-mcp-stronghold-archive/v1"
+ACTIVITY = Path("zh_CN/gamedata/excel/activity_table.json")
+ARCHIVE = Path("zh_CN") / contract.STRONGHOLD_ARCHIVE_REL
+SEASON = "AUTOCHESS_SEASON"
+VERSIONED = "AUTOCHESS"
+VERIFY = "act1vautochess"
+
+
+def _object(value, label: str, *, nonempty: bool = False) -> dict:
+    if not isinstance(value, dict) or (nonempty and not value):
+        raise ValueError(f"{label} must be a {'non-empty ' if nonempty else ''}JSON object")
+    return value
+
+
+def _fields(value, label: str, expected: set[str]) -> None:
+    if _object(value, label).keys() != expected:
+        raise ValueError(f"invalid {label} fields: {sorted(value.keys() ^ expected)}")
+
+
+def _id(value, label: str) -> str:
+    if (not isinstance(value, str) or not value.strip() or value in (".", "..", VERIFY)
+            or any(c in value for c in ("/", "\\", "\0"))):
+        raise ValueError(f"invalid {label}: {value!r}")
+    return value
+
+
+def _unique(pairs: list) -> dict:
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError(f"duplicate JSON key {key!r}")
+        result[key] = value
+    return result
+
+
+def _reject_constant(value: str):
+    raise ValueError(f"non-finite JSON number: {value}")
+
+
+def _parse(raw: bytes, label: str) -> dict:
+    try:
+        value = json.loads(raw.decode("utf-8"), object_pairs_hook=_unique,
+                           parse_constant=_reject_constant)
+        return _object(value, label)
+    except ValueError as exc:
+        raise ValueError(f"invalid {label}: {exc}") from exc
+
+
+def _read(path: Path) -> bytes:
+    try:
+        return path.read_bytes()
+    except OSError as exc:
+        raise ValueError(f"cannot read {path}: {exc}") from exc
+
+
+def _live(table: dict) -> dict[str, dict]:
+    """Index only formal gameplay blocks. None denotes a single unversioned payload."""
+    _object(table, "activity_table.json")
+    _object(table.get("basicInfo"), "activity_table.json basicInfo", nonempty=True)
+    activity = _object(table.get("activity"), "activity_table.json activity", nonempty=True)
+    _object(table.get("autoChessData"), "activity_table.json autoChessData")
+    result = {}
+    for kind in (SEASON, VERSIONED):
+        for sid, block in _object(activity.get(kind, {}), kind).items():
+            if sid == VERIFY:
+                continue
+            _id(sid, "season id")
+            if sid in result:
+                raise ValueError(f"conflicting live kind for {sid}")
+            _object(table["basicInfo"].get(sid), f"basicInfo[{sid}]", nonempty=True)
+            _object(block, f"{kind}[{sid}]", nonempty=True)
+            if kind == VERSIONED:
+                for vid, payload in block.items():
+                    _id(vid, "version id")
+                    _object(payload, f"{sid}/{vid} payload", nonempty=True)
+            result[sid] = {None: block} if kind == SEASON else block
+    return result
+
+
+def _band_ids(node):
+    # In addition to bandDataListDict, trainingNpcList references bands by ID.
+    if isinstance(node, dict):
+        for key, value in node.items():
+            if key == "bandId" and value is not None:
+                yield _id(value, "bandId")
+            else:
+                yield from _band_ids(value)
+    elif isinstance(node, list):
+        for value in node:
+            yield from _band_ids(value)
+
+
+def _metadata(data: dict, sid: str, vid: str | None, payload: dict) -> dict:
+    def select(name: str, ids: set) -> dict:
+        entries = _object(data.get(name, {}), name)
+        result = {}
+        for key in sorted(ids):
+            _id(key, name)
+            result[key] = _object(entries.get(key), f"{sid} {name}[{key}]", nonempty=True)
+        return result
+
+    bands = set(_object(payload.get("bandDataListDict", {}), "bandDataListDict"))
+    bands.update(_band_ids(payload))
+    bosses = set(_object(payload.get("bossInfoDict", {}), "bossInfoDict"))
+    versions = {}
+    if vid is not None:
+        versions = select("versionInfoDict", {vid})
+        entry = versions[vid]
+        if entry.get("versionId") != vid or entry.get("activityId") != sid:
+            raise ValueError(f"invalid versionId or activityId for {sid}/{vid}")
+    return {
+        "versionInfoDict": versions,
+        "bandDataDict": select("bandDataDict", bands),
+        "bossInfoDict": select("bossInfoDict", bosses),
+    }
+
+
+def _validate_source(source: dict) -> None:
+    _fields(source, "source", {"releaseTag", "versionId", "publicationRevision",
+                               "activityTableSha256", "firstCaptured", "lastVerified"})
+    _id(source["releaseTag"], "releaseTag")
+    _id(source["versionId"], "versionId")
+    revision = source["publicationRevision"]
+    if type(revision) is not int or revision < 1:
+        raise ValueError("invalid publicationRevision")
+    tag = source["releaseTag"]
+    if tag.startswith(("data-", "datarev-")) and tag != _release_tag(source["versionId"], revision):
+        raise ValueError("release tag does not match source versionId and publicationRevision")
+    digest = source["activityTableSha256"]
+    if not isinstance(digest, str) or not re.fullmatch("[0-9a-f]{64}", digest):
+        raise ValueError("invalid activityTableSha256")
+    for key in ("firstCaptured", "lastVerified"):
+        stamp = source[key]
+        if not isinstance(stamp, str) or datetime.fromisoformat(stamp).utcoffset() != timedelta(0):
+            raise ValueError(f"invalid UTC timestamp: {key}")
+
+
+def _entries(season: dict) -> dict:
+    return {None: season} if season["kind"] == SEASON else season["versions"]
+
+
+def _validate_archive(archive: dict) -> None:
+    _fields(archive, "archive", {"schemaVersion", "seasons"})
+    if archive["schemaVersion"] != SCHEMA_VERSION:
+        raise ValueError("unsupported Stronghold archive schemaVersion")
+    for sid, season in _object(archive["seasons"], "seasons").items():
+        _id(sid, "season id")
+        kind = _object(season, sid).get("kind")
+        if kind == SEASON:
+            _fields(season, sid, {"kind", "basicInfo", "source", "autoChessData", "season"})
+        elif kind == VERSIONED:
+            _fields(season, sid, {"kind", "basicInfo", "versions"})
+            _object(season["versions"], f"{sid} versions", nonempty=True)
+        else:
+            raise ValueError(f"invalid kind for {sid}")
+        basic = _object(season["basicInfo"], f"{sid} basicInfo", nonempty=True)
+        if basic.get("id", sid) != sid or basic.get("type") == "AUTOCHESS_VERIFY1":
+            raise ValueError(f"invalid basicInfo for {sid}")
+        for vid, entry in _entries(season).items():
+            if kind == VERSIONED:
+                _id(vid, "version id")
+                _fields(entry, f"{sid}/{vid}", {"source", "autoChessData", "payload"})
+            _validate_source(entry["source"])
+            key = "season" if kind == SEASON else "payload"
+            payload = _object(entry[key], f"{sid} {key}", nonempty=True)
+            data = _object(entry["autoChessData"], "autoChessData")
+            if data != _metadata(data, sid, vid, payload):
+                raise ValueError(f"unscoped or incomplete autoChessData for {sid}/{vid}")
+
+
+def validate_archive_file(path: Path) -> dict:
+    archive = _parse(_read(path), str(path))
+    _validate_archive(archive)
+    return archive
+
+
+def _archive(root: Path) -> dict:
+    path = root / ARCHIVE
+    if path.exists() or path.is_symlink():
+        return validate_archive_file(path)
+    return {"schemaVersion": SCHEMA_VERSION, "seasons": {}}
+
+
+def _coverage(live: dict, seasons: dict) -> set[tuple[str, str | None]]:
+    keys = {(sid, vid) for sid, block in live.items() for vid in block}
+    for sid, season in seasons.items():
+        if sid in live and (None in live[sid]) != (season["kind"] == SEASON):
+            raise ValueError(f"conflicting kind for {sid}")
+        for vid in _entries(season):
+            if (sid, vid) in keys:
+                raise ValueError(f"live/archive overlap: {sid}/{vid}")
+            keys.add((sid, vid))
+    return keys
+
+
+def validate_history(candidate: Path, baseline: Path | None) -> None:
+    def coverage(root: Path) -> set:
+        table = _parse(_read(root / ACTIVITY), str(root / ACTIVITY))
+        return _coverage(_live(table), _archive(root)["seasons"])
+
+    current = coverage(candidate)
+    if baseline is not None and baseline.exists():
+        if (baseline / ARCHIVE).exists() and not (candidate / ARCHIVE).exists():
+            raise ValueError("missing inherited Stronghold archive")
+        missing = coverage(baseline) - current
+        if missing:
+            raise ValueError(f"dropped Stronghold season/version: {sorted(missing)}")
+
+
+def _release_tag(version: str, revision: int) -> str:
+    return f"data-{version}" if revision == 1 else f"datarev-{version}-r{revision}"
+
+
+def _source(meta: dict, raw: bytes, now: str | datetime | None, *, manual: bool = False) -> dict:
+    _object(meta, "source metadata")
+    source = _object(meta.get("source", {}), "manifest source")
+    version = meta.get("versionId", meta.get("version_id", source.get("versionId")))
+    if version is None and manual:
+        version = "manual"
+    _id(version, "source versionId")
+    revision = meta.get("publicationRevision", meta.get("publication_revision", 1))
+    tag = _release_tag(version, revision)
+    stamp = datetime.now(UTC) if now is None else now
+    if isinstance(stamp, datetime):
+        if stamp.tzinfo is None:
+            raise ValueError("capture time must include a timezone")
+        stamp = stamp.astimezone(UTC).isoformat().replace("+00:00", "Z")
+    result = {
+        "releaseTag": meta.get("releaseTag", meta.get("release_tag", tag)),
+        "versionId": version,
+        "publicationRevision": revision,
+        "activityTableSha256": hashlib.sha256(raw).hexdigest(),
+        "firstCaptured": stamp,
+        "lastVerified": stamp,
+    }
+    _validate_source(result)
+    if "activityTableSha256" in meta and meta["activityTableSha256"] != result["activityTableSha256"]:
+        raise ValueError("activity_table.json checksum mismatch")
+    return result
+
+
+def _retired(table: dict, previous: dict, live: dict, source: dict, *, seed: bool = False) -> dict:
+    """Only a consecutive baseline can establish a partial version retirement."""
+    retired = {}
+    for sid, block in previous.items():
+        current = live.get(sid, {})
+        if seed and current:
+            continue
+        if current and (None in current) != (None in block):
+            raise ValueError(f"conflicting kind for {sid}")
+        missing = block.keys() - current.keys()
+        if not missing:
+            continue
+        basic = table["basicInfo"][sid]
+        data = table["autoChessData"]
+        if None in missing:
+            retired[sid] = {
+                "kind": SEASON, "basicInfo": basic, "source": source, "season": block[None],
+                "autoChessData": _metadata(data, sid, None, block[None]),
+            }
+        else:
+            retired[sid] = {
+                "kind": VERSIONED, "basicInfo": basic,
+                "versions": {
+                    vid: {"source": source, "payload": block[vid],
+                          "autoChessData": _metadata(data, sid, vid, block[vid])}
+                    for vid in sorted(missing)
+                },
+            }
+    return retired
+
+
+def _merge_history(seasons: dict, additions: dict) -> None:
+    for sid, incoming in additions.items():
+        if sid not in seasons:
+            seasons[sid] = incoming
+        elif seasons[sid]["kind"] != incoming["kind"]:
+            raise ValueError(f"conflicting archived kind for {sid}")
+        elif incoming["kind"] == VERSIONED:
+            for vid, entry in incoming["versions"].items():
+                seasons[sid]["versions"].setdefault(vid, entry)
+
+
+def _read_seed(seed_path: Path, manifest: dict) -> bytes:
+    path = seed_path / contract.EXCEL_ASSET if seed_path.is_dir() else seed_path
+    if seed_path.is_dir() and not path.exists():
+        return _read(seed_path / ACTIVITY)
+    try:
+        with path.open("rb") as stream:
+            if "assets" in manifest:
+                assets = _object(manifest["assets"], "assets")
+                asset = _object(assets.get(contract.EXCEL_ASSET), contract.EXCEL_ASSET)
+                if hashlib.file_digest(stream, "sha256").hexdigest() != asset.get("sha256"):
+                    raise ValueError(f"seed checksum mismatch: {path}")
+                stream.seek(0)
+            with zipfile.ZipFile(stream) as archive:
+                if archive.namelist().count(ACTIVITY.as_posix()) != 1:
+                    raise ValueError(f"expected exactly one {ACTIVITY} in {path}")
+                return archive.read(ACTIVITY.as_posix())
+    except (OSError, zipfile.BadZipFile) as exc:
+        raise ValueError(f"invalid seed ZIP {path}: {exc}") from exc
+
+
+def extract_seed_archive(
+    seed_path: Path, live_activity: dict, *, seed_meta: dict | None = None,
+    release_tag: str | None = None, version_id: str | None = None,
+    publication_revision: int | None = None, now: str | datetime | None = None,
+) -> dict:
+    """Read a release directory or Excel ZIP without extracting the whole tree."""
+    root = seed_path if seed_path.is_dir() else seed_path.parent
+    manifest_path = root / contract.MANIFEST_ASSET
+    manifest = _parse(_read(manifest_path), str(manifest_path)) if manifest_path.exists() else {}
+    raw = _read_seed(seed_path, manifest)
+    meta = dict(seed_meta or {})
+    if release_tag is not None:
+        meta["releaseTag"] = release_tag
+    if version_id is not None:
+        meta["versionId"] = version_id
+    if publication_revision is not None:
+        meta["publicationRevision"] = publication_revision
+    source = _source(meta or manifest, raw, now)
+    if manifest and meta and source != _source(manifest, raw, source["firstCaptured"]):
+        raise ValueError("seed identity does not match manifest")
+    table = _parse(raw, str(ACTIVITY))
+    retired = _retired(table, _live(table), _live(live_activity), source, seed=True)
+    result = {"schemaVersion": SCHEMA_VERSION, "seasons": retired}
+    _validate_archive(result)
+    return result
+
+
+def _prune(seasons: dict, live: dict) -> None:
+    for sid in seasons.keys() & live.keys():
+        season = seasons[sid]
+        if (None in live[sid]) != (season["kind"] == SEASON):
+            raise ValueError(f"conflicting kind for {sid}")
+        if season["kind"] == SEASON:
+            del seasons[sid]
+        else:
+            for vid in live[sid]:
+                season["versions"].pop(vid, None)
+            if not season["versions"]:
+                del seasons[sid]
+
+
+def _write_archive(target: Path, archive: dict) -> None:
+    encoded = json.dumps(archive, ensure_ascii=False, sort_keys=True, indent=2, allow_nan=False) + "\n"
+    target.parent.mkdir(parents=True, exist_ok=True)
+    stream = tempfile.NamedTemporaryFile(dir=target.parent, delete=False)
+    temp = Path(stream.name)
+    try:
+        with stream:
+            stream.write(encoded.encode("utf-8"))
+        temp.replace(target)
+    finally:
+        temp.unlink(missing_ok=True)
+
+
+def retry_capture_time(workdir: Path) -> str | None:
+    """Recover the capture clock before merge_trees clears a previous attempt.
+
+    Only reuse a timestamp for the same pair of activity tables. Never carry
+    records from a stale candidate into a new merge.
+    """
+    candidate = workdir / "candidate"
+    baseline = workdir / "baseline" / ACTIVITY
+    if not (candidate / ARCHIVE).is_file() or not baseline.is_file():
+        return None
+    if (not (candidate / ACTIVITY).is_file()
+            or _read(candidate / ACTIVITY) != _read(workdir / "normalized" / ACTIVITY)):
+        return None
+    digest = hashlib.sha256(_read(baseline)).hexdigest()
+    for season in validate_archive_file(candidate / ARCHIVE)["seasons"].values():
+        for entry in _entries(season).values():
+            if entry["source"]["activityTableSha256"] == digest:
+                return entry["source"]["firstCaptured"]
+    return None
+
+
+def update_stronghold_archive(
+    baseline_dir: Path, normalized_dir: Path, candidate_dir: Path, *,
+    baseline_meta: dict | None = None, seed_path: Path | None = None,
+    seed_meta: dict | None = None, now: str | datetime | None = None,
+) -> dict:
+    """Overlay retired records, prune live records, then atomically replace the archive."""
+    # The file overlay would hide a missing extraction behind the baseline copy.
+    root = normalized_dir if normalized_dir.exists() else candidate_dir
+    raw_live = _read(root / ACTIVITY)
+    table = _parse(raw_live, str(root / ACTIVITY))
+    live = _live(table)
+    if seed_path is not None and root != candidate_dir and _read(candidate_dir / ACTIVITY) != raw_live:
+        raise ValueError("candidate activity_table.json differs from normalized extraction")
+    archive = _archive(baseline_dir)
+    seasons = archive["seasons"]
+    target = candidate_dir / ARCHIVE
+    if baseline_dir.exists():
+        raw = _read(baseline_dir / ACTIVITY)
+        previous = _parse(raw, str(baseline_dir / ACTIVITY))
+        previous_live = _live(previous)
+        _coverage(previous_live, seasons)
+        source = _source(baseline_meta or {}, raw, now, manual=True)
+        retired = _retired(previous, previous_live, live, source)
+    else:
+        retired = {}
+
+    # A repair can be repeated or seeded from multiple historical releases.
+    if target.exists():
+        _merge_history(seasons, validate_archive_file(target)["seasons"])
+    _prune(seasons, live)
+    _merge_history(seasons, retired)
+    if seed_path is not None:
+        seed = extract_seed_archive(seed_path, table, seed_meta=seed_meta, now=now)
+        _merge_history(seasons, seed["seasons"])
+
+    _validate_archive(archive)
+    _coverage(live, seasons)
+    if seasons or (baseline_dir / ARCHIVE).exists():
+        _write_archive(target, archive)
+    elif target.exists():
+        # A standalone repair may have pruned the last candidate-only record.
+        target.unlink()
+    return archive
