@@ -67,10 +67,13 @@ def _read(path: Path) -> bytes:
         raise ValueError(f"cannot read {path}: {exc}") from exc
 
 
-def _validate_basic(sid: str, basic: dict) -> None:
+def _validate_basic(sid: str, basic: dict, expected_kind: str) -> None:
     _object(basic, f"basicInfo[{sid}]", nonempty=True)
-    if basic.get("id", sid) != sid or basic.get("type") == "AUTOCHESS_VERIFY1":
+    kind = basic.get("type")
+    if basic.get("id", sid) != sid or kind == "AUTOCHESS_VERIFY1":
         raise ValueError(f"invalid basicInfo for {sid}")
+    if kind in (SEASON, VERSIONED) and kind != expected_kind:
+        raise ValueError(f"conflicting basicInfo.type for {sid}: {kind} != {expected_kind}")
 
 
 def _live(table: dict) -> dict[str, dict]:
@@ -87,7 +90,7 @@ def _live(table: dict) -> dict[str, dict]:
             _id(sid, "season id")
             if sid in result:
                 raise ValueError(f"conflicting live kind for {sid}")
-            _validate_basic(sid, table["basicInfo"].get(sid))
+            _validate_basic(sid, table["basicInfo"].get(sid), kind)
             _object(block, f"{kind}[{sid}]", nonempty=True)
             # Only validated gameplay can replace history. Legacy metadata-only
             # entries with null versionId never enter this index.
@@ -114,29 +117,50 @@ def _band_ids(node):
             yield from _band_ids(value)
 
 
+def _gameplay_refs(block: dict) -> dict[str, set[str]]:
+    bands = set(_object(block.get("bandDataListDict", {}), "bandDataListDict"))
+    bands.update(_band_ids(block))
+    bosses = set(_object(block.get("bossInfoDict", {}), "bossInfoDict"))
+    return {"bandDataDict": bands, "bossInfoDict": bosses}
+
+
 def _metadata(data: dict, sid: str, vid: str | None, payload: dict) -> dict:
-    def select(name: str, ids: set) -> dict:
-        entries = _object(data.get(name, {}), name)
+    def select(source: dict, name: str, ids: set, id_field: str | None = None) -> dict:
+        entries = _object(source.get(name, {}), name)
         result = {}
         for key in sorted(ids):
             _id(key, name)
-            result[key] = _object(entries.get(key), f"{sid} {name}[{key}]", nonempty=True)
+            entry = _object(entries.get(key), f"{sid} {name}[{key}]", nonempty=True)
+            if id_field is not None and entry.get(id_field, key) != key:
+                raise ValueError(f"invalid {id_field} for {sid} {name}[{key}]")
+            result[key] = entry
         return result
 
-    bands = set(_object(payload.get("bandDataListDict", {}), "bandDataListDict"))
-    bands.update(_band_ids(payload))
-    bosses = set(_object(payload.get("bossInfoDict", {}), "bossInfoDict"))
     versions = {}
     if vid is not None:
-        versions = select("versionInfoDict", {vid})
+        versions = select(data, "versionInfoDict", {vid})
         entry = versions[vid]
         if entry.get("versionId") != vid or entry.get("activityId") != sid:
             raise ValueError(f"invalid versionId or activityId for {sid}/{vid}")
-    return {
-        "versionInfoDict": versions,
-        "bandDataDict": select("bandDataDict", bands),
-        "bossInfoDict": select("bossInfoDict", bosses),
-    }
+
+    # Training overrides stay inside the payload. Only references from that
+    # subtree can use them; unresolved training IDs still require global data.
+    gameplay = payload.copy()
+    training = gameplay.pop("trainingData", None)
+    refs = _gameplay_refs(gameplay)
+    fields = {"bandDataDict": "bandId", "bossInfoDict": "bossId"}
+    if training is not None:
+        training = _object(training, "trainingData").copy()
+        overrides = _object(training.pop("overrideAutoChessData", {}), "overrideAutoChessData")
+        for name, ids in _gameplay_refs(training).items():
+            local = _object(overrides.get(name, {}), name)
+            select(overrides, name, ids & local.keys(), fields[name])
+            refs[name].update(ids - local.keys())
+
+    result = {"versionInfoDict": versions}
+    for name, ids in refs.items():
+        result[name] = select(data, name, ids, fields[name])
+    return result
 
 
 def _validate_source(source: dict) -> None:
@@ -177,7 +201,7 @@ def _validate_archive(archive: dict) -> None:
             _object(season["versions"], f"{sid} versions", nonempty=True)
         else:
             raise ValueError(f"invalid kind for {sid}")
-        _validate_basic(sid, season["basicInfo"])
+        _validate_basic(sid, season["basicInfo"], kind)
         for vid, entry in _entries(season).items():
             if kind == VERSIONED:
                 _id(vid, "version id")

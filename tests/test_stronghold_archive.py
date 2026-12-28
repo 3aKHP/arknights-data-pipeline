@@ -5,13 +5,14 @@ import sys
 import zipfile
 import zlib
 from copy import deepcopy
+from io import BytesIO
 
 import pytest
 
 from akdp import cli, contract, package
 from akdp.merge import merge_trees
 from akdp.normalize import normalize_extraction
-from akdp.sqlite_artifact import restore_originals
+from akdp.sqlite_artifact import restore_originals, verify_source_blob
 from akdp.stronghold_archive import (
     ACTIVITY, ARCHIVE, extract_seed_archive, update_stronghold_archive, validate_archive_file,
 )
@@ -299,6 +300,7 @@ def history(tmp_path):
 @pytest.mark.parametrize("sid,damage", [
     (S3, "versionId"), (S3, "activityId"), (S3, "bandDataDict"), (S3, "bossInfoDict"),
     (S1, "bandDataDict"), (S1, "bossInfoDict"), (S1, "id"), (S3, "type"),
+    (S1, "bandId"), (S3, "bossId"), (S1, "formal_type"), (S3, "formal_type"),
 ])
 def test_bad_live_reappearance_cannot_replace_history(history, tmp_path, monkeypatch, sid, damage):
     _, retired, archive = history
@@ -311,6 +313,12 @@ def test_bad_live_reappearance_cannot_replace_history(history, tmp_path, monkeyp
         del data[damage]["npc"]
     elif damage == "bossInfoDict":
         del data[damage]["boss_1"]
+    elif damage == "bandId":
+        data["bandDataDict"]["band_a"]["bandId"] = "band_b"
+    elif damage == "bossId":
+        data["bossInfoDict"]["boss_1"]["bossId"] = "boss_2"
+    elif damage == "formal_type":
+        live["basicInfo"][sid]["type"] = "AUTOCHESS" if sid == S1 else "AUTOCHESS_SEASON"
     elif damage in ("id", "type"):
         live["basicInfo"][sid][damage] = S2 if damage == "id" else "AUTOCHESS_VERIFY1"
     else:
@@ -329,8 +337,74 @@ def test_bad_live_reappearance_cannot_replace_history(history, tmp_path, monkeyp
         del archive["seasons"][sid]["versions"]["V3_1"]
     _write(candidate, ARCHIVE, archive)
     result = validate_candidate(candidate, baseline)
-    field = "basicInfo" if damage in ("id", "type") else damage
+    field = "basicInfo" if damage in ("id", "type", "formal_type") else damage
     assert any("Stronghold archive" in error and field in error for error in result.errors)
+
+
+@pytest.mark.parametrize("name,key,field", [
+    ("bandDataDict", "band_a", "bandId"), ("bossInfoDict", "boss_1", "bossId"),
+])
+@pytest.mark.parametrize("bad_id", ["wrong", None, 123])
+def test_archive_rejects_contradictory_embedded_id(history, name, key, field, bad_id):
+    _, candidate, archive = history
+    data = archive["seasons"][S3]["versions"]["V3_1"]["autoChessData"]
+    data[name][key][field] = bad_id
+    _write(candidate, ARCHIVE, archive)
+    with pytest.raises(ValueError, match=field):
+        validate_archive_file(candidate / ARCHIVE)
+    assert any(field in message for message in validate_candidate(candidate).errors)
+
+
+@pytest.mark.parametrize("sid,kind", [(S1, "AUTOCHESS"), (S3, "AUTOCHESS_SEASON")])
+def test_archive_rejects_conflicting_formal_type(history, sid, kind):
+    _, candidate, archive = history
+    archive["seasons"][sid]["basicInfo"]["type"] = kind
+    _write(candidate, ARCHIVE, archive)
+    with pytest.raises(ValueError, match="basicInfo"):
+        validate_archive_file(candidate / ARCHIVE)
+
+
+def test_optional_identity_fields_and_unreferenced_metadata(tmp_path):
+    table = _table("old", seasons=[S1], versions={S3: ["V3_1"]})
+    del table["basicInfo"][S1]["type"]
+    table["basicInfo"][S3]["type"] = "DEFAULT"
+    data = table["autoChessData"]
+    del data["bandDataDict"]["band_a"]["bandId"]
+    del data["bossInfoDict"]["boss_1"]["bossId"]
+    data["bandDataDict"]["unused"]["bandId"] = "other"
+    base = _candidate(tmp_path / "base", table)
+    candidate = _candidate(tmp_path / "candidate", _MIN_ACTIVITY_TABLE)
+    update_stronghold_archive(base, tmp_path / "absent", candidate)
+    assert validate_candidate(candidate, base).ok
+
+
+def test_training_overrides_are_local_to_training_gameplay(tmp_path):
+    table = _table("live", versions={S3: ["V3_1"]})
+    payload = table["activity"]["AUTOCHESS"][S3]["V3_1"]
+    local = "band_training_amiya"
+    training = payload["trainingData"] = {
+        "overrideAutoChessData": {"bandDataDict": {local: {"bandId": local}}},
+        "bandDataListDict": {local: {"bandId": local}},
+        "trainingNpcList": [{"bandId": local}, {"bandId": "npc"}],
+    }
+    payload["trainingNpcList"] = []
+    base = _candidate(tmp_path / "base", table)
+    candidate = _candidate(tmp_path / "candidate", _MIN_ACTIVITY_TABLE)
+    archive = update_stronghold_archive(base, tmp_path / "absent", candidate)
+    entry = archive["seasons"][S3]["versions"]["V3_1"]
+    assert entry["payload"]["trainingData"] == training
+    assert set(entry["autoChessData"]["bandDataDict"]) == {"band_a", "band_b", "npc"}
+    assert validate_candidate(candidate, base).ok
+
+    training["overrideAutoChessData"]["bandDataDict"][local]["bandId"] = "other"
+    _write(base, ACTIVITY, table)
+    assert any("bandId" in error for error in validate_candidate(base).errors)
+    training["overrideAutoChessData"]["bandDataDict"][local]["bandId"] = local
+
+    # A local definition cannot satisfy a missing global reference.
+    payload["trainingNpcList"].append({"bandId": local})
+    _write(base, ACTIVITY, table)
+    assert any(local in error for error in validate_candidate(base).errors)
 
 
 @pytest.mark.parametrize("field,value", [
@@ -412,6 +486,34 @@ def test_no_empty_stub_or_silent_first_retirement(tmp_path):
     assert not (candidate / ARCHIVE).exists()
     _candidate(base, _table("old", seasons=[S1]))
     assert not validate_candidate(candidate, base).ok
+
+
+@pytest.mark.parametrize("damage,reason", [
+    ("truncated", "incomplete"), ("concatenated", "trailing data"),
+    ("short_length", "exceeds declared size"), ("long_length", "length mismatch"),
+    ("same_length_change", "checksum"),
+])
+def test_strict_multichunk_source_blob(damage, reason):
+    raw = bytes(range(256)) * 300  # 75 KiB, beyond the decoder's 64 KiB chunk
+    digest = hashlib.sha256(raw).hexdigest()
+    length = len(raw)
+    encoded = zlib.compress(raw)
+    output = BytesIO()
+    verify_source_blob(encoded, length, digest, output=output)
+    assert output.getvalue() == raw
+
+    if damage == "truncated":
+        encoded = encoded[:-1]
+    elif damage == "concatenated":
+        encoded += zlib.compress(b"second stream")
+    elif damage == "short_length":
+        length -= 1
+    elif damage == "long_length":
+        length += 1
+    else:
+        encoded = zlib.compress(raw[:-1] + b"!")
+    with pytest.raises(ValueError, match=reason):
+        verify_source_blob(encoded, length, digest)
 
 
 def test_package_and_restore_originals(history, tmp_path):
