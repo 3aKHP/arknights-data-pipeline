@@ -407,6 +407,67 @@ def test_training_overrides_are_local_to_training_gameplay(tmp_path):
     assert any(local in error for error in validate_candidate(base).errors)
 
 
+@pytest.fixture
+def training_boss_table():
+    table = _table("live", versions={S3: ["V3_1"]})
+    payload = table["activity"]["AUTOCHESS"][S3]["V3_1"]
+    payload["bossInfoDict"] = {}  # Only the nested training battle references boss_1.
+    payload["trainingData"] = {
+        "battleDataDict": {"mode_training_2": {"4": [{"bossId": "boss_1"}, {"bossId": None}]}},
+        "overrideAutoChessData": {"bossInfoDict": {
+            "boss_1": {"bossId": "boss_1", "enemyId": "training"},
+            "unused": {"bossId": "not_a_reference"},
+        }},
+    }
+    return table
+
+
+@pytest.mark.parametrize("local", [True, False])
+def test_training_battle_selects_local_boss_then_global(training_boss_table, tmp_path, local):
+    table = training_boss_table
+    training = table["activity"]["AUTOCHESS"][S3]["V3_1"]["trainingData"]
+    if not local:
+        del training["overrideAutoChessData"]["bossInfoDict"]["boss_1"]
+    base = _candidate(tmp_path / "base", table)
+    candidate = _candidate(tmp_path / "candidate", _MIN_ACTIVITY_TABLE)
+    update_stronghold_archive(base, tmp_path / "absent", candidate)
+    archive = validate_archive_file(candidate / ARCHIVE)
+    entry = archive["seasons"][S3]["versions"]["V3_1"]
+    assert entry["payload"]["trainingData"] == training
+    global_boss = table["autoChessData"]["bossInfoDict"]["boss_1"]
+    assert entry["autoChessData"]["bossInfoDict"] == ({} if local else {"boss_1": global_boss})
+    assert validate_candidate(candidate, base).ok
+
+
+@pytest.mark.parametrize("damage", ["local_mismatch", "global_mismatch", "missing"])
+def test_invalid_training_boss_preserves_history(
+    history, training_boss_table, tmp_path, monkeypatch, damage,
+):
+    _, retired, _ = history
+    baseline = tmp_path / "baseline"
+    retired.rename(baseline)
+    original = (baseline / ARCHIVE).read_bytes()
+    table = training_boss_table
+    training = table["activity"]["AUTOCHESS"][S3]["V3_1"]["trainingData"]
+    local = training["overrideAutoChessData"]["bossInfoDict"]
+    fallback = table["autoChessData"]["bossInfoDict"]
+    if damage == "local_mismatch":
+        local["boss_1"]["bossId"] = "wrong"  # A valid global record must not hide this.
+    else:
+        del local["boss_1"]
+        if damage == "global_mismatch":
+            fallback["boss_1"]["bossId"] = "wrong"
+        else:
+            del fallback["boss_1"]
+
+    _write(tmp_path / "extract/cn", "gamedata/excel/activity_table.json", table)
+    with pytest.raises(ValueError, match="bossInfoDict.*boss_1"):
+        _cli(monkeypatch, tmp_path, "merge")
+    candidate = tmp_path / "candidate"
+    assert (candidate / ARCHIVE).read_bytes() == (baseline / ARCHIVE).read_bytes() == original
+    assert any("bossInfoDict[boss_1]" in error for error in validate_candidate(candidate).errors)
+
+
 @pytest.mark.parametrize("field,value", [
     ("schemaVersion", "v2"), ("kind", "AUTOCHESS_VERIFY1"), ("versions", {}),
     ("basicInfo", None), ("season", {}), ("payload", {}), ("autoChessData", None),

@@ -104,23 +104,26 @@ def _live(table: dict) -> dict[str, dict]:
     return result
 
 
-def _band_ids(node):
-    # In addition to bandDataListDict, trainingNpcList references bands by ID.
-    if isinstance(node, dict):
-        for key, value in node.items():
-            if key == "bandId" and value is not None:
-                yield _id(value, "bandId")
-            else:
-                yield from _band_ids(value)
-    elif isinstance(node, list):
-        for value in node:
-            yield from _band_ids(value)
-
-
 def _gameplay_refs(block: dict) -> dict[str, set[str]]:
     bands = set(_object(block.get("bandDataListDict", {}), "bandDataListDict"))
-    bands.update(_band_ids(block))
     bosses = set(_object(block.get("bossInfoDict", {}), "bossInfoDict"))
+    targets = {"bandId": bands, "bossId": bosses}
+
+    # NPCs and battle rounds can reference IDs absent from the gameplay dictionaries.
+    def collect(node) -> None:
+        if isinstance(node, dict):
+            for key, value in node.items():
+                if key == "overrideAutoChessData":
+                    continue  # Definitions are not references.
+                if key in targets and value is not None:
+                    targets[key].add(_id(value, key))
+                else:
+                    collect(value)
+        elif isinstance(node, list):
+            for value in node:
+                collect(value)
+
+    collect(block)
     return {"bandDataDict": bands, "bossInfoDict": bosses}
 
 
@@ -150,8 +153,8 @@ def _metadata(data: dict, sid: str, vid: str | None, payload: dict) -> dict:
     refs = _gameplay_refs(gameplay)
     fields = {"bandDataDict": "bandId", "bossInfoDict": "bossId"}
     if training is not None:
-        training = _object(training, "trainingData").copy()
-        overrides = _object(training.pop("overrideAutoChessData", {}), "overrideAutoChessData")
+        training = _object(training, "trainingData")
+        overrides = _object(training.get("overrideAutoChessData", {}), "overrideAutoChessData")
         for name, ids in _gameplay_refs(training).items():
             local = _object(overrides.get(name, {}), name)
             select(overrides, name, ids & local.keys(), fields[name])
