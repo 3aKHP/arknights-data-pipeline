@@ -119,9 +119,26 @@ def test_seed_real_shape_and_deterministic_repair(tmp_path):
     assert (candidate / ARCHIVE).read_bytes() == expected
 
 
-def test_seed_cli_directory_without_manifest(tmp_path, monkeypatch):
+@pytest.mark.parametrize("manifest", [
+    {}, SEED_META, {**SEED_META, "assets": None}, {**SEED_META, "assets": {}},
+    {**SEED_META, "assets": {contract.EXCEL_ASSET: {}}},
+    {**SEED_META, "assets": {contract.EXCEL_ASSET: {"sha256": "invalid"}}},
+])
+def test_seed_zip_requires_checksum_even_with_explicit_identity(tmp_path, manifest):
+    seed = _seed(tmp_path / "seed")
+    _write(seed.parent, "manifest.json", manifest)
+    with pytest.raises(ValueError, match="assets|zh_CN-excel.zip|checksum|sha256"):
+        extract_seed_archive(seed, _MIN_ACTIVITY_TABLE, seed_meta=SEED_META)
+
+
+@pytest.mark.parametrize("use_zip", [False, True])
+def test_seed_cli_without_manifest(tmp_path, monkeypatch, use_zip):
     seed = tmp_path / "seed"
-    _write(seed, ACTIVITY, _table("old", seasons=[S1, S2]))
+    if use_zip:
+        seed = _seed(seed)
+        (seed.parent / "manifest.json").unlink()
+    else:
+        _write(seed, ACTIVITY, _table("old", seasons=[S1, S2]))
     candidate = _candidate(tmp_path / "candidate", _table("live", seasons=[S2]))
     args = ("stronghold-seed", "--seed", seed)
     with pytest.raises(ValueError):
@@ -157,6 +174,27 @@ def test_malformed_version_metadata_cannot_be_captured(tmp_path):
     with pytest.raises(ValueError, match="versionId"):
         update_stronghold_archive(baseline, tmp_path / "absent", candidate)
     assert not (candidate / ARCHIVE).exists()
+
+
+@pytest.mark.parametrize("scenario", ["new", "changed", "kept"])
+def test_merge_stats_include_final_archive(tmp_path, monkeypatch, scenario):
+    base = tmp_path / "baseline"
+    old = _table("old", seasons=[S1])
+    _write(base, ACTIVITY, old)
+    if scenario != "new":
+        update_stronghold_archive(tmp_path / "absent", tmp_path / "normalized", base,
+                                  seed_path=_seed(tmp_path / "seed"), now=NOW)
+    live = old if scenario == "kept" else _MIN_ACTIVITY_TABLE
+    _write(tmp_path / "extract/cn", "gamedata/excel/activity_table.json", live)
+    _cli(monkeypatch, tmp_path, "merge")
+    stats = json.loads((tmp_path / "merge.json").read_text())["stats"]
+    assert stats["added_files"] == ([contract.STRONGHOLD_ARCHIVE_REL] if scenario == "new" else [])
+    changed = [] if scenario == "kept" else ["gamedata/excel/activity_table.json"]
+    if scenario == "changed":
+        changed.append(contract.STRONGHOLD_ARCHIVE_REL)
+    assert stats["changed_files"] == sorted(changed)
+    assert stats["kept_from_baseline"] == int(scenario == "kept")
+    assert sum(stats[k] for k in ("added", "changed", "unchanged", "kept_from_baseline")) == 2
 
 
 def test_continuous_accumulation_merge_and_reappearance(tmp_path, monkeypatch):
@@ -256,6 +294,43 @@ def history(tmp_path):
     result = update_stronghold_archive(base, tmp_path / "absent", candidate, now=NOW)
     assert validate_candidate(candidate, base).ok
     return base, candidate, result
+
+
+@pytest.mark.parametrize("sid,damage", [
+    (S3, "versionId"), (S3, "activityId"), (S3, "bandDataDict"), (S3, "bossInfoDict"),
+    (S1, "bandDataDict"), (S1, "bossInfoDict"), (S1, "id"), (S3, "type"),
+])
+def test_bad_live_reappearance_cannot_replace_history(history, tmp_path, monkeypatch, sid, damage):
+    _, retired, archive = history
+    baseline = tmp_path / "baseline"
+    retired.rename(baseline)
+    original = (baseline / ARCHIVE).read_bytes()
+    live = _table("new", seasons=[S1]) if sid == S1 else _table("new", versions={S3: ["V3_1"]})
+    data = live["autoChessData"]
+    if damage == "bandDataDict":
+        del data[damage]["npc"]
+    elif damage == "bossInfoDict":
+        del data[damage]["boss_1"]
+    elif damage in ("id", "type"):
+        live["basicInfo"][sid][damage] = S2 if damage == "id" else "AUTOCHESS_VERIFY1"
+    else:
+        data["versionInfoDict"]["V3_1"][damage] = None if damage == "versionId" else S2
+
+    _write(tmp_path / "extract/cn", "gamedata/excel/activity_table.json", live)
+    with pytest.raises(ValueError):
+        _cli(monkeypatch, tmp_path, "merge")
+    candidate = tmp_path / "candidate"
+    assert (candidate / ARCHIVE).read_bytes() == (baseline / ARCHIVE).read_bytes() == original
+
+    # Simulate the previous producer's incorrect pruning. Coverage alone would pass.
+    if sid == S1:
+        del archive["seasons"][sid]
+    else:
+        del archive["seasons"][sid]["versions"]["V3_1"]
+    _write(candidate, ARCHIVE, archive)
+    result = validate_candidate(candidate, baseline)
+    field = "basicInfo" if damage in ("id", "type") else damage
+    assert any("Stronghold archive" in error and field in error for error in result.errors)
 
 
 @pytest.mark.parametrize("field,value", [
@@ -366,7 +441,9 @@ def test_package_and_restore_originals(history, tmp_path):
     assert (tmp_path / "next" / ARCHIVE).read_bytes() == (candidate / ARCHIVE).read_bytes()
 
 
-@pytest.mark.parametrize("damage", ["zh_CN-excel.zip", "zh_CN.zip", "original", "excel", "story", "blob"])
+@pytest.mark.parametrize("damage", [
+    "zh_CN-excel.zip", "zh_CN.zip", "original", "excel", "story", "blob", "trailing",
+])
 def test_packaging_blocks_mismatched_copies(history, tmp_path, monkeypatch, damage):
     _, candidate, _ = history
     dist = tmp_path / "dist"
@@ -381,11 +458,19 @@ def test_packaging_blocks_mismatched_copies(history, tmp_path, monkeypatch, dama
             with sqlite3.connect(dist / contract.SQLITE_DATABASE) as db:
                 if damage == "blob":
                     db.execute("UPDATE source_blobs SET body=?", (zlib.compress(b"{}"),))
+                elif damage == "trailing":
+                    raw = (candidate / ARCHIVE).read_bytes()
+                    digest = hashlib.sha256(raw).hexdigest()
+                    body, = db.execute(
+                        "SELECT body FROM source_blobs WHERE sha256=?", (digest,)
+                    ).fetchone()
+                    db.execute("UPDATE source_blobs SET body=? WHERE sha256=?", (body + b"junk", digest))
                 else:
                     db.execute("DELETE FROM sources WHERE namespace=?", (damage,))
         return result
 
     monkeypatch.setattr(package, "build_sqlite", corrupt)
-    with pytest.raises(ValueError, match="Stronghold archive"):
+    error = "Stronghold archive.*trailing data" if damage == "trailing" else "Stronghold archive"
+    with pytest.raises(ValueError, match=error):
         package.package_candidate(candidate, dist)
     assert not (dist / "manifest.json").exists()

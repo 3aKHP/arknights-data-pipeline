@@ -8,13 +8,12 @@ import shutil
 import sqlite3
 import subprocess
 import zipfile
-import zlib
 from contextlib import closing
 from pathlib import Path
 
 from . import __version__, contract
 from .normalize import policy_manifest
-from .sqlite_artifact import build_sqlite
+from .sqlite_artifact import build_sqlite, verify_source_blob
 
 _ZIP_EPOCH = (1980, 1, 1, 0, 0, 0)
 
@@ -64,9 +63,12 @@ def _verify_stronghold(candidate: Path, dist: Path) -> None:
                 "SELECT s.sha256,b.raw_len,b.body FROM sources s JOIN source_blobs b USING(sha256) "
                 "WHERE s.namespace=? AND s.path=?", (namespace, key),
             ).fetchone()
-            if (row is None or row[0] != expected or row[1] != path.stat().st_size
-                    or hashlib.sha256(zlib.decompress(row[2])).hexdigest() != expected):
+            if row is None or row[0] != expected or row[1] != path.stat().st_size:
                 raise ValueError(f"Stronghold archive missing or mismatched in SQLite {namespace}")
+            try:
+                verify_source_blob(row[2], row[1], expected)
+            except ValueError as exc:
+                raise ValueError(f"invalid Stronghold archive in SQLite {namespace}: {exc}") from exc
 
 
 def _git_provenance() -> dict[str, object]:

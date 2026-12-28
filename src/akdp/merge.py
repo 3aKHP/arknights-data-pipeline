@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import json
 import shutil
+from bisect import insort
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -24,6 +25,17 @@ class MergeStats:
     changed: list[str] = field(default_factory=list)
     unchanged: int = 0
     kept_from_baseline: int = 0  # baseline-only files (client-removed content)
+
+    def reconcile_generated(self, baseline: Path, candidate: Path, rel: str) -> None:
+        """Account for a producer-only file created or updated after the overlay."""
+        old, new = baseline / rel, candidate / rel
+        if not new.is_file():
+            return
+        if not old.is_file():
+            insort(self.added, rel)
+        elif not _same_file(old, new):
+            self.kept_from_baseline -= 1
+            insort(self.changed, rel)
 
     def to_dict(self) -> dict:
         return {

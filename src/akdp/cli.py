@@ -140,12 +140,11 @@ def cmd_merge(args: argparse.Namespace) -> int:
     workdir = args.workdir
     zh_view = normalize_extraction(workdir / "extract", workdir / "normalized", server=args.server)
     capture_time = stronghold_archive.retry_capture_time(workdir)
-    stats = merge_mod.merge_trees(
-        workdir / "baseline" / "zh_CN",
-        zh_view,
-        workdir / "candidate" / "zh_CN",
-    )
+    baseline = workdir / "baseline" / "zh_CN"
+    candidate = workdir / "candidate" / "zh_CN"
+    stats = merge_mod.merge_trees(baseline, zh_view, candidate)
     _update_stronghold(workdir, now=capture_time)
+    stats.reconcile_generated(baseline, candidate, contract.STRONGHOLD_ARCHIVE_REL)
     info = merge_mod.load_hot_update_version(workdir / "extract")
     (workdir / "merge.json").write_text(
         json.dumps({"stats": stats.to_dict(), "source": info}, ensure_ascii=False, indent=2) + "\n",

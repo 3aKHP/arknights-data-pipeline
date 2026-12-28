@@ -67,12 +67,18 @@ def _read(path: Path) -> bytes:
         raise ValueError(f"cannot read {path}: {exc}") from exc
 
 
+def _validate_basic(sid: str, basic: dict) -> None:
+    _object(basic, f"basicInfo[{sid}]", nonempty=True)
+    if basic.get("id", sid) != sid or basic.get("type") == "AUTOCHESS_VERIFY1":
+        raise ValueError(f"invalid basicInfo for {sid}")
+
+
 def _live(table: dict) -> dict[str, dict]:
     """Index only formal gameplay blocks. None denotes a single unversioned payload."""
     _object(table, "activity_table.json")
     _object(table.get("basicInfo"), "activity_table.json basicInfo", nonempty=True)
     activity = _object(table.get("activity"), "activity_table.json activity", nonempty=True)
-    _object(table.get("autoChessData"), "activity_table.json autoChessData")
+    data = _object(table.get("autoChessData"), "activity_table.json autoChessData")
     result = {}
     for kind in (SEASON, VERSIONED):
         for sid, block in _object(activity.get(kind, {}), kind).items():
@@ -81,13 +87,17 @@ def _live(table: dict) -> dict[str, dict]:
             _id(sid, "season id")
             if sid in result:
                 raise ValueError(f"conflicting live kind for {sid}")
-            _object(table["basicInfo"].get(sid), f"basicInfo[{sid}]", nonempty=True)
+            _validate_basic(sid, table["basicInfo"].get(sid))
             _object(block, f"{kind}[{sid}]", nonempty=True)
-            if kind == VERSIONED:
-                for vid, payload in block.items():
+            # Only validated gameplay can replace history. Legacy metadata-only
+            # entries with null versionId never enter this index.
+            entries = {None: block} if kind == SEASON else block
+            for vid, payload in entries.items():
+                if kind == VERSIONED:
                     _id(vid, "version id")
                     _object(payload, f"{sid}/{vid} payload", nonempty=True)
-            result[sid] = {None: block} if kind == SEASON else block
+                _metadata(data, sid, vid, payload)
+            result[sid] = entries
     return result
 
 
@@ -167,9 +177,7 @@ def _validate_archive(archive: dict) -> None:
             _object(season["versions"], f"{sid} versions", nonempty=True)
         else:
             raise ValueError(f"invalid kind for {sid}")
-        basic = _object(season["basicInfo"], f"{sid} basicInfo", nonempty=True)
-        if basic.get("id", sid) != sid or basic.get("type") == "AUTOCHESS_VERIFY1":
-            raise ValueError(f"invalid basicInfo for {sid}")
+        _validate_basic(sid, season["basicInfo"])
         for vid, entry in _entries(season).items():
             if kind == VERSIONED:
                 _id(vid, "version id")
@@ -295,16 +303,19 @@ def _merge_history(seasons: dict, additions: dict) -> None:
                 seasons[sid]["versions"].setdefault(vid, entry)
 
 
-def _read_seed(seed_path: Path, manifest: dict) -> bytes:
+def _read_seed(seed_path: Path, manifest: dict | None) -> bytes:
     path = seed_path / contract.EXCEL_ASSET if seed_path.is_dir() else seed_path
     if seed_path.is_dir() and not path.exists():
         return _read(seed_path / ACTIVITY)
     try:
         with path.open("rb") as stream:
-            if "assets" in manifest:
-                assets = _object(manifest["assets"], "assets")
+            if manifest is not None:
+                assets = _object(manifest.get("assets"), "assets")
                 asset = _object(assets.get(contract.EXCEL_ASSET), contract.EXCEL_ASSET)
-                if hashlib.file_digest(stream, "sha256").hexdigest() != asset.get("sha256"):
+                digest = asset.get("sha256")
+                if not isinstance(digest, str) or not re.fullmatch("[0-9a-f]{64}", digest):
+                    raise ValueError(f"invalid seed sha256 for {contract.EXCEL_ASSET}")
+                if hashlib.file_digest(stream, "sha256").hexdigest() != digest:
                     raise ValueError(f"seed checksum mismatch: {path}")
                 stream.seek(0)
             with zipfile.ZipFile(stream) as archive:
@@ -323,7 +334,9 @@ def extract_seed_archive(
     """Read a release directory or Excel ZIP without extracting the whole tree."""
     root = seed_path if seed_path.is_dir() else seed_path.parent
     manifest_path = root / contract.MANIFEST_ASSET
-    manifest = _parse(_read(manifest_path), str(manifest_path)) if manifest_path.exists() else {}
+    manifest = None
+    if manifest_path.exists() or manifest_path.is_symlink():
+        manifest = _parse(_read(manifest_path), str(manifest_path))
     raw = _read_seed(seed_path, manifest)
     meta = dict(seed_meta or {})
     if release_tag is not None:
@@ -332,7 +345,7 @@ def extract_seed_archive(
         meta["versionId"] = version_id
     if publication_revision is not None:
         meta["publicationRevision"] = publication_revision
-    source = _source(meta or manifest, raw, now)
+    source = _source(meta or manifest or {}, raw, now)
     if manifest and meta and source != _source(manifest, raw, source["firstCaptured"]):
         raise ValueError("seed identity does not match manifest")
     table = _parse(raw, str(ACTIVITY))

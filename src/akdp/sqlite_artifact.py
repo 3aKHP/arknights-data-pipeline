@@ -12,6 +12,7 @@ import shutil
 import sqlite3
 import subprocess
 import tempfile
+from typing import BinaryIO
 import zlib
 
 from . import contract
@@ -107,6 +108,35 @@ def _verify(database: Path, compressed: Path, value: dict) -> None:
             raise ValueError("SQLite metadata differs from descriptor")
 
 
+def verify_source_blob(
+    encoded: bytes, length: int, digest: str, *, output: BinaryIO | None = None,
+) -> None:
+    """Verify exactly one bounded zlib stream, optionally writing its decoded bytes."""
+    if (type(length) is not int or length < 0 or not isinstance(encoded, bytes)
+            or not isinstance(digest, str) or not re.fullmatch("[0-9a-f]{64}", digest)):
+        raise ValueError("invalid SQLite source blob")
+    decoder = zlib.decompressobj()
+    hasher = hashlib.sha256()
+    total = 0
+    remaining = encoded
+    while remaining and not decoder.eof:
+        try:
+            chunk = decoder.decompress(remaining, min(1 << 16, length - total + 1))
+        except zlib.error as exc:
+            raise ValueError("invalid SQLite source compression") from exc
+        total += len(chunk)
+        if total > length:
+            raise ValueError("SQLite source exceeds declared size")
+        if output is not None:
+            output.write(chunk)
+        hasher.update(chunk)
+        remaining = decoder.unconsumed_tail
+    if not decoder.eof or decoder.unused_data:
+        raise ValueError("incomplete SQLite source stream or trailing data")
+    if total != length or hasher.hexdigest() != digest:
+        raise ValueError("SQLite source checksum/length mismatch")
+
+
 def restore_originals(compressed: Path, value: dict, destination: Path) -> None:
     """Recover the full candidate tree, including files outside the legacy ZIPs."""
     with tempfile.TemporaryDirectory(prefix=".sqlite-restore-", dir=compressed.parent) as temporary:
@@ -136,31 +166,15 @@ def restore_originals(compressed: Path, value: dict, destination: Path) -> None:
                 target = destination.joinpath(*parts)
                 if not target.resolve().is_relative_to(root) or target.is_symlink():
                     raise ValueError("unsafe SQLite original source destination")
-                if (type(length) is not int or length < 0 or not isinstance(encoded, bytes)
-                        or not isinstance(digest, str) or not re.fullmatch("[0-9a-f]{64}", digest)):
-                    raise ValueError("invalid SQLite original source blob")
-                exists = target.exists()
-                if exists and (not target.is_file() or target.stat().st_size != length
-                               or _hash(target) != digest):
-                    raise ValueError("SQLite original source differs from legacy ZIP")
-                target.parent.mkdir(parents=True, exist_ok=True)
                 # Existing ZIP files must agree; only SQLite-only files need writing.
-                with (open(os.devnull, "wb") if exists else target.open("wb")) as output:
-                    decoder = zlib.decompressobj()
-                    hasher = hashlib.sha256()
-                    total = 0
-                    remaining = encoded
-                    while remaining:
-                        chunk = decoder.decompress(remaining, min(1 << 16, length - total + 1))
-                        total += len(chunk)
-                        if total > length:
-                            raise ValueError("SQLite original source exceeds declared size")
-                        output.write(chunk)
-                        hasher.update(chunk)
-                        remaining = decoder.unconsumed_tail
-                    if (not decoder.eof or decoder.unused_data or total != length
-                            or hasher.hexdigest() != digest):
-                        raise ValueError("SQLite original source checksum/length mismatch")
+                if target.exists():
+                    if not target.is_file() or target.stat().st_size != length or _hash(target) != digest:
+                        raise ValueError("SQLite original source differs from legacy ZIP")
+                    verify_source_blob(encoded, length, digest)
+                else:
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    with target.open("wb") as output:
+                        verify_source_blob(encoded, length, digest, output=output)
                 restored += 1
         if restored == 0:
             raise ValueError("SQLite baseline has no original source archive")
