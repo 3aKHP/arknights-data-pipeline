@@ -41,6 +41,7 @@ from . import package as package_mod
 from . import publish as publish_mod
 from . import story as story_mod
 from . import story_supplement as story_supplement_mod
+from . import stronghold_archive
 from . import summarize as summarize_mod
 from . import validate as validate_mod
 from .images_state import (
@@ -114,14 +115,36 @@ def cmd_fetch(args: argparse.Namespace) -> int:
     return 0
 
 
+def _update_stronghold(workdir: Path, **kwargs) -> dict:
+    baseline = workdir / "baseline"
+    manifest = baseline / contract.MANIFEST_ASSET
+    meta = json.loads(manifest.read_text(encoding="utf-8")) if manifest.exists() else None
+    return stronghold_archive.update_stronghold_archive(
+        baseline, workdir / "normalized", workdir / "candidate", baseline_meta=meta, **kwargs,
+    )
+
+
+def cmd_stronghold_seed(args: argparse.Namespace) -> int:
+    meta = None
+    if any(value is not None for value in (args.release_tag, args.version_id, args.revision)):
+        if not (args.release_tag and args.version_id and args.revision):
+            raise ValueError("provide --release-tag, --version-id and --revision together")
+        meta = {"releaseTag": args.release_tag, "versionId": args.version_id,
+                "publicationRevision": args.revision}
+    archive = _update_stronghold(args.workdir, seed_path=args.seed, seed_meta=meta)
+    print(f"Stronghold archive: {len(archive['seasons'])} seasons")
+    return 0
+
+
 def cmd_merge(args: argparse.Namespace) -> int:
     workdir = args.workdir
     zh_view = normalize_extraction(workdir / "extract", workdir / "normalized", server=args.server)
-    stats = merge_mod.merge_trees(
-        workdir / "baseline" / "zh_CN",
-        zh_view,
-        workdir / "candidate" / "zh_CN",
-    )
+    capture_time = stronghold_archive.retry_capture_time(workdir)
+    baseline = workdir / "baseline" / "zh_CN"
+    candidate = workdir / "candidate" / "zh_CN"
+    stats = merge_mod.merge_trees(baseline, zh_view, candidate)
+    _update_stronghold(workdir, now=capture_time)
+    stats.reconcile_generated(baseline, candidate, contract.STRONGHOLD_ARCHIVE_REL)
     info = merge_mod.load_hot_update_version(workdir / "extract")
     (workdir / "merge.json").write_text(
         json.dumps({"stats": stats.to_dict(), "source": info}, ensure_ascii=False, indent=2) + "\n",
@@ -785,6 +808,13 @@ def main() -> int:
 
     p = sub.add_parser("merge", help="normalize + merge into candidate tree")
     p.set_defaults(func=cmd_merge)
+
+    p = sub.add_parser("stronghold-seed", help="seed a repair candidate from a historical release")
+    p.add_argument("--seed", type=Path, required=True, help="release directory or zh_CN-excel.zip")
+    p.add_argument("--release-tag", help="source release tag if no manifest is available")
+    p.add_argument("--version-id", help="source versionId")
+    p.add_argument("--revision", type=_publication_revision, help="source publicationRevision")
+    p.set_defaults(func=cmd_stronghold_seed)
 
     p = sub.add_parser("package", help="build LTS zips, full SQLite database and manifest")
     p.add_argument("--sqlite-compiler", type=Path, help="Rust compiler path (or PRTS_DATA_COMPILER)")

@@ -225,6 +225,9 @@ def download_baseline(baseline: Path, *, clobber: bool = False) -> None:
                 zf.extractall(candidate)
         if has_sqlite:
             restore_originals(staging / contract.SQLITE_ASSET, value, candidate)
+        if manifest is not None:
+            # Keep the verified source identity outside the distributed zh_CN tree.
+            (staging / contract.MANIFEST_ASSET).replace(candidate / contract.MANIFEST_ASSET)
         shutil.rmtree(staging)
         if not _baseline_ready(candidate):
             raise RuntimeError("downloaded baseline is missing required contract files")

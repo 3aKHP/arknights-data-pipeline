@@ -7,7 +7,7 @@ import json
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from . import contract
+from . import contract, stronghold_archive
 
 
 def _summary_sidecar_errors(values: dict, metadata: dict) -> list[str]:
@@ -86,7 +86,7 @@ def validate_candidate(
     # --- gate 1: contract files exist and parse
     for name in contract.REQUIRED_EXCEL_FILES:
         p = zh / "gamedata/excel" / name
-        if not p.exists():
+        if not p.is_file():
             res.errors.append(f"missing required excel file: gamedata/excel/{name}")
         elif _count_records(p) is None:
             res.errors.append(f"unparseable excel file: gamedata/excel/{name}")
@@ -154,7 +154,7 @@ def validate_candidate(
     for p in zh.rglob("*.json"):
         try:
             json.loads(p.read_bytes().decode("utf-8"))
-        except (UnicodeDecodeError, json.JSONDecodeError):
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
             bad += 1
             if bad <= 10:
                 res.errors.append(f"invalid JSON/UTF-8: {p.relative_to(zh)}")
@@ -319,6 +319,12 @@ def validate_candidate(
                 "events": len(events),
                 "chapters": sum(len(e.get("chapters") or []) for e in events),
             }
+
+    # --- gate 6c: formal Stronghold seasons and versions survive file replacement
+    try:
+        stronghold_archive.validate_history(candidate, baseline)
+    except ValueError as exc:
+        res.errors.append(f"Stronghold archive: {exc}")
 
     # --- gate 7: summary acceptance (standing release gate)
     # Full-inventory scan with zero LLM cost: every chapter/event discovered

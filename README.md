@@ -118,6 +118,24 @@ uv run akdp --workdir <repair-workdir> publish --revision 2 --execute
 
 `publicationRevision` 在普通 `data-<versionId>` 发布中为 1；修订从 2 起递增，使用 `datarev-<versionId>-r<N>`，不标 Latest。发布前核对 manifest 源身份、修订号、校验结果及本地资产哈希，已经公开的修订资产不可覆盖。保留原包与私有账本；修订后通过 PRTS-MCP 双实现验证发现、下载、校验、激活和摘要工具输出。下一次正常发布以最高 `(versionId, revision)` 的正式数据包为基线继承修复内容。
 
+### 卫戍协议历史赛季
+
+`merge` 对照基线和本次解包的 `activity_table.json`，将退役的正式赛季或单个版本写入
+`zh_CN/gamedata/excel/_akdp/stronghold_protocol.json`（`prts-mcp-stronghold-archive/v1`）。
+重新上线的条目会从归档移除。原活动表保持不变，`_akdp/` 由流水线保留。
+
+补录早于基线的退役赛季时，在准备好 `candidate/` 的独立修复目录执行以下命令。
+旧版 ZIP 旁应放置对应的 `manifest.json`，命令会核对清单中的 ZIP SHA-256。
+
+```bash
+uv run akdp --workdir <repair-workdir> stronghold-seed --seed <old-release>/zh_CN-excel.zip
+uv run akdp --workdir <repair-workdir> validate
+```
+
+`--seed` 也接受含 `zh_CN/` 的已验证快照目录。缺少清单时，需同时指定旧版的
+`--release-tag`、`--version-id` 和 `--revision`。纯修复目录可省略 `normalized/`。
+若保留该目录，其中的活动表必须与候选表一致。
+
 ## 自动化（GitHub Actions）
 
 `.github/workflows/data-pipeline.yml` 每 2 小时运行一次：`check` 短路时 ~45 秒退出，

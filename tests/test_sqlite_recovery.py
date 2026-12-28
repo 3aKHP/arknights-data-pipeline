@@ -14,6 +14,7 @@ import pytest
 from akdp import baseline, contract, sqlite_artifact
 from akdp.merge import merge_trees
 from akdp.package import package_candidate
+from test_core import _MIN_ACTIVITY_TABLE
 
 
 def _candidate(root: Path) -> None:
@@ -21,6 +22,7 @@ def _candidate(root: Path) -> None:
     excel.mkdir(parents=True)
     for name in contract.REQUIRED_EXCEL_FILES:
         (excel / name).write_text("{}", encoding="utf-8")
+    (excel / "activity_table.json").write_text(json.dumps(_MIN_ACTIVITY_TABLE))
     (excel / "stage_table.json").write_text('{"stages":{}}', encoding="utf-8")
     (excel / "item_table.json").write_text('{"items":{}}', encoding="utf-8")
     levels = root / "zh_CN/gamedata/levels/enemydata"
@@ -80,6 +82,7 @@ def test_sqlite_only_history_survives_baseline_merge_and_next_release(tmp_path, 
     downloaded = _serve(monkeypatch, dist)
     restored = tmp_path / "restored"
     baseline.download_baseline(restored)
+    assert (restored / contract.MANIFEST_ASSET).read_bytes() == (dist / contract.MANIFEST_ASSET).read_bytes()
     assert contract.SQLITE_ASSET in downloaded
     extraction = tmp_path / "extraction"
     extraction.mkdir()

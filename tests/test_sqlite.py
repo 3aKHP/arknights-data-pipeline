@@ -11,6 +11,7 @@ import pytest
 from akdp import contract
 from akdp.package import package_candidate
 from akdp.sqlite_artifact import build_sqlite, validate_sqlite_descriptor
+from test_core import _MIN_ACTIVITY_TABLE
 
 
 def _input(root: Path) -> bytes:
@@ -18,6 +19,7 @@ def _input(root: Path) -> bytes:
     excel.mkdir(parents=True)
     for name in contract.REQUIRED_EXCEL_FILES:
         (excel / name).write_text("{}", encoding="utf-8")
+    (excel / "activity_table.json").write_text(json.dumps(_MIN_ACTIVITY_TABLE))
     (excel / "stage_table.json").write_text('{"stages":{}}', encoding="utf-8")
     (excel / "item_table.json").write_text('{"items":{}}', encoding="utf-8")
     raw = (b'{"char_x":{"name":"x","future":{"u64":18446744073709551615,'

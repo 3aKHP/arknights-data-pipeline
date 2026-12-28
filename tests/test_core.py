@@ -21,6 +21,7 @@ def _write(root: Path, rel: str, content) -> None:
 
 def _mk_tree(root: Path, *, char_names, old_level: bool = True) -> None:
     zh = root / "zh_CN"
+    _write(zh, "gamedata/excel/activity_table.json", _MIN_ACTIVITY_TABLE)
     _write(zh, "gamedata/excel/character_table.json",
            {f"char_{i}": {"name": n, "rarity": "TIER_5"} for i, n in enumerate(char_names)})
     for name in ("handbook_info_table", "charword_table", "story_review_table",
@@ -32,6 +33,11 @@ def _mk_tree(root: Path, *, char_names, old_level: bool = True) -> None:
     _write(zh, "gamedata/levels/enemydata/enemy_database.json", {"enemies": []})
     if old_level:
         _write(zh, "gamedata/levels/activities/act1/level_act1_01.json", {})
+
+
+_MIN_ACTIVITY_TABLE = {
+    "basicInfo": {"event": {"id": "event"}}, "activity": {"OTHER": {}}, "autoChessData": {},
+}
 
 
 #: minimal gacha_table shape satisfying the recruitment contract gate
@@ -100,6 +106,7 @@ def _complete_sqlite_input(zh):
         path = zh / "gamedata/excel" / name
         if not path.exists():
             value = {
+                "activity_table.json": _MIN_ACTIVITY_TABLE,
                 "stage_table.json": {"stages": {}},
                 "item_table.json": {"items": {}},
             }.get(name, {})
