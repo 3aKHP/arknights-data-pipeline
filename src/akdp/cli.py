@@ -39,6 +39,7 @@ from . import fetch as fetch_mod
 from . import merge as merge_mod
 from . import package as package_mod
 from . import publish as publish_mod
+from . import signing as signing_mod
 from . import story as story_mod
 from . import story_supplement as story_supplement_mod
 from . import stronghold_archive
@@ -272,6 +273,68 @@ def cmd_publish(args: argparse.Namespace) -> int:
         workdir / "dist", source_id=source_id,
         title_suffix=source_id, dry_run=not args.execute,
         revision=getattr(args, "revision", 1),
+        signing_key_text=signing_mod.load_signing_key_text(),
+        require_signature=getattr(args, "require_signature", False),
+    )
+    return 0
+
+
+def cmd_sign_file(args: argparse.Namespace) -> int:
+    try:
+        key_text = signing_mod.load_signing_key_text(key_file=args.key_file)
+        if key_text is None:
+            raise RuntimeError(
+                f"no signing key configured (pass --key-file or set "
+                f"{signing_mod.ENV_SIGNING_KEY} / {signing_mod.ENV_SIGNING_KEY_FILE})"
+            )
+        sk = signing_mod.parse_secret_key(key_text, algorithm=args.algorithm)
+        out = signing_mod.sign_file(
+            args.path,
+            sk,
+            tag=args.tag,
+            asset_name=args.asset_name,
+            output_path=args.output,
+            algorithm=args.algorithm,
+        )
+    except (OSError, RuntimeError, ValueError) as exc:
+        print(f"[sign-file] ERROR: {exc}", file=sys.stderr)
+        return 1
+    bound_name = args.asset_name if args.asset_name is not None else args.path.name
+    print(
+        f"signed {args.path} -> {out} "
+        f"(algorithm={sk.algorithm}, key_id={sk.key_id}, tag={args.tag}, file={bound_name})"
+    )
+    return 0
+
+
+def cmd_verify_file(args: argparse.Namespace) -> int:
+    try:
+        pubkey_input = args.pubkey
+        try:
+            pk = signing_mod.parse_public_key(pubkey_input, algorithm=args.algorithm)
+        except signing_mod.SigningError:
+            if "\n" not in pubkey_input and "\r" not in pubkey_input and Path(pubkey_input).is_file():
+                pk = signing_mod.parse_public_key(
+                    Path(pubkey_input).read_text(encoding="utf-8"),
+                    algorithm=args.algorithm,
+                )
+            else:
+                raise
+        verified = signing_mod.verify_file(
+            args.path,
+            args.sig,
+            pk,
+            expected_tag=args.tag,
+            expected_file=args.asset_name,
+            algorithm=args.algorithm,
+        )
+    except (OSError, RuntimeError, ValueError) as exc:
+        print(f"[verify-file] FAIL: {exc}", file=sys.stderr)
+        return 1
+    print(
+        f"verified {args.path} "
+        f"(algorithm={verified.algorithm}, key_id={verified.key_id}, "
+        f"tag={verified.tag}, file={verified.file})"
     )
     return 0
 
@@ -654,7 +717,10 @@ def cmd_images_publish(args: argparse.Namespace) -> int:
         print(f"[images-publish] unknown mode: {mode}", file=sys.stderr)
         return 1
 
+    require_signature = getattr(args, "require_signature", False)
     if manifest.get("schemaVersion") == "akdp-images/v2":
+        if require_signature:
+            raise RuntimeError("release signing (--require-signature) is not yet supported for akdp-images/v2")
         from .images_publish_v2 import publish
         previous_path = dist_dir / "previous-index.json"
         if not previous_path.exists():
@@ -667,6 +733,8 @@ def cmd_images_publish(args: argparse.Namespace) -> int:
         images_publish.publish_images(
             dist_dir, version_id=version_id, mode=mode,
             dry_run=not args.execute, delta_empty=delta_empty,
+            signing_key_text=signing_mod.load_signing_key_text(),
+            require_signature=require_signature,
         )
 
     if args.execute:
@@ -711,6 +779,18 @@ def _run_pipeline(
             print(f"[{log_prefix}] versionId unchanged ({published}), nothing to do")
             return 0
         print(f"[{log_prefix}] version changed: {published} -> {remote['versionId']}")
+    if getattr(args, "publish", False) and getattr(args, "require_signature", False):
+        try:
+            key_text = signing_mod.load_signing_key_text()
+            if key_text is None:
+                raise RuntimeError(
+                    f"signing required (--require-signature) but no signing key configured "
+                    f"(set {signing_mod.ENV_SIGNING_KEY} or {signing_mod.ENV_SIGNING_KEY_FILE})"
+                )
+            signing_mod.parse_secret_key(key_text)
+        except (RuntimeError, signing_mod.SigningError) as exc:
+            print(f"[{log_prefix}] {exc}", file=sys.stderr)
+            return 1
     for cmd in steps:
         rc = cmd(args)
         if rc != 0:
@@ -834,7 +914,34 @@ def main() -> int:
     p.add_argument("--revision", type=_publication_revision, default=1,
                    help="1 publishes data-<versionId>; >=2 publishes an immutable "
                         "datarev-<versionId>-r<N> repair revision (never --latest)")
+    p.add_argument("--require-signature", action="store_true",
+                   help="fail closed if no release signing key is configured")
     p.set_defaults(func=cmd_publish)
+
+    p = sub.add_parser("sign-file", help="sign an asset file into a detached .sig sidecar")
+    p.add_argument("path", type=Path, help="path to asset file to sign")
+    p.add_argument("--tag", required=True, help="release tag bound in trusted comment")
+    p.add_argument("--asset-name", default=None,
+                   help="asset filename bound in trusted comment (defaults to input basename)")
+    p.add_argument("--output", type=Path, default=None,
+                   help="output signature path (defaults to <path>.sig)")
+    p.add_argument("--key-file", type=Path, default=None,
+                   help="path to signing secret key file (overrides env)")
+    p.add_argument("--algorithm", default=signing_mod.ALGORITHM_MINISIGN_ED25519,
+                   help="signing algorithm identifier")
+    p.set_defaults(func=cmd_sign_file)
+
+    p = sub.add_parser("verify-file", help="verify a detached .sig sidecar against an asset file")
+    p.add_argument("path", type=Path, help="path to asset file to verify")
+    p.add_argument("--sig", type=Path, required=True, help="path to detached .sig file")
+    p.add_argument("--pubkey", required=True,
+                   help="public key string, algorithm-prefixed key, or path to .pub file")
+    p.add_argument("--tag", required=True, help="expected release tag in trusted comment")
+    p.add_argument("--asset-name", default=None,
+                   help="expected asset filename in trusted comment (defaults to input basename)")
+    p.add_argument("--algorithm", default=None,
+                   help="optional expected signing algorithm identifier")
+    p.set_defaults(func=cmd_verify_file)
 
     p = sub.add_parser("images-fetch", help="download changed chararts/skinpack AB bundles")
     p.add_argument("--image-format", choices=("v1", "v2"), default="v1")
@@ -867,6 +974,8 @@ def main() -> int:
     p = sub.add_parser("images-publish", help="publish image releases (dry-run by default)")
     p.add_argument("--image-repo", default=check_mod.DIST_REPO)
     p.add_argument("--execute", action="store_true", help="actually create GitHub releases")
+    p.add_argument("--require-signature", action="store_true",
+                   help="fail closed if no release signing key is configured")
     p.set_defaults(func=cmd_images_publish)
 
     p = sub.add_parser("images-run", help="full image pipeline: fetch → extract → index → variants → package → publish")
@@ -876,6 +985,8 @@ def main() -> int:
     p.add_argument("--part-target-bytes", type=int, default=1024**3)
     p.add_argument("--force", action="store_true", help="run even if versionId is unchanged")
     p.add_argument("--publish", action="store_true", help="auto-publish after successful run")
+    p.add_argument("--require-signature", action="store_true",
+                   help="fail closed if no release signing key is configured")
     p.add_argument("--excel-dir", type=Path, required=True,
                    help="path to gamedata/excel/")
     p.add_argument("--allow-inventory-rebuild", action="store_true", help="allow complete inventory scan on GitHub-hosted runners")
@@ -891,6 +1002,8 @@ def main() -> int:
     p.add_argument("--clobber", action="store_true")
     p.add_argument("--force", action="store_true", help="run even if versionId is unchanged")
     p.add_argument("--publish", action="store_true", help="auto-publish after successful run")
+    p.add_argument("--require-signature", action="store_true",
+                   help="fail closed if no release signing key is configured")
     p.add_argument("--attempts", type=int, default=5)
     p.add_argument("--astr-path", type=Path, default=Path("vendor/ASTR-Script"))
     p.add_argument("--probes-file", type=Path, default=Path("config/probes.json"))
