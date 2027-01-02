@@ -513,7 +513,11 @@ def test_publish_images_signs_and_uploads_index_sig(
         require_signature=True,
     )
     upload_cmds = [cmd for cmd in commands if "upload" in cmd and "images-27-01-02_img" in cmd]
-    assert any(str(sig_path) in cmd for cmd in upload_cmds)
+    uploaded_order = [cmd[-1] for cmd in upload_cmds]
+    assert str(sig_path) in uploaded_order
+    assert str(dist / contract.IMAGE_INDEX_ASSET) in uploaded_order
+    assert uploaded_order.index(str(sig_path)) < uploaded_order.index(str(dist / contract.IMAGE_INDEX_ASSET))
+    assert all(len([arg for arg in cmd if arg.startswith(str(dist))]) == 1 for cmd in upload_cmds)
 
     # Private key must never be written into dist
     sk_b64 = sk_text.strip().splitlines()[1]

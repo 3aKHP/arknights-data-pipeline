@@ -182,10 +182,11 @@ def _publish_baseline(
     sentinel_assets.append(index_path)
     if state_path.exists():
         sentinel_assets.append(state_path)
-    _run_with_retry([
-        "gh", "release", "upload", delta_tag,
-        "-R", DIST_REPO, "--clobber", *(str(asset) for asset in sentinel_assets),
-    ], "upload sentinel + index.json")
+    for asset in sentinel_assets:
+        _run_with_retry([
+            "gh", "release", "upload", delta_tag,
+            "-R", DIST_REPO, "--clobber", str(asset),
+        ], f"upload {asset.name}")
     _logger.info("[images-publish] baseline %s + sentinel %s published", tag, delta_tag)
 
 
