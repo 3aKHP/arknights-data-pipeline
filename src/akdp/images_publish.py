@@ -176,9 +176,10 @@ def _publish_baseline(
         ], f"create sentinel {delta_tag}")
     else:
         _update_draft_notes(delta_tag, delta_title, delta_notes)
-    sentinel_assets = [sentinel, index_path]
+    sentinel_assets = [sentinel]
     if sig_path is not None:
         sentinel_assets.append(sig_path)
+    sentinel_assets.append(index_path)
     if state_path.exists():
         sentinel_assets.append(state_path)
     _run_with_retry([
@@ -234,9 +235,10 @@ def _publish_delta(
     else:
         _update_draft_notes(tag, title, notes_file)
 
-    assets = [delta_zip, index_path]
+    assets = [delta_zip]
     if sig_path is not None:
         assets.append(sig_path)
+    assets.append(index_path)
     if state_path.exists():
         assets.append(state_path)
     for asset in assets:
