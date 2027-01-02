@@ -2,7 +2,7 @@
 
 日期：2026-10-29（裁决日期；以合并记录标识公开生效时间）
 
-状态：**冻结的临时裁决**。本文不替代 [`image-baseline-lifecycle-preliminary-memo.md`](image-baseline-lifecycle-preliminary-memo.md)（后者继续作为评估素材），在其第 5 节“当前临时边界”基础上作出本轮窗口的正式裁决，并登记实验轨道。完整生命周期冻结文档的承诺**顺延至下一候选窗口（2027 农历新年）前**；届时如本文与最终冻结文档冲突，以最终冻结文档为准。
+状态：**Superseded（2027-01-02）**。鉴于 `akdp-images/v2`（`images2-*`）生产发布仍为 `0`，经综合评估已正式决定**取消 `akdp-images/v2` 生产激活与 2027 农历新年 v2 切换**（对应 `prts-mcp` `ADR-0032`）；现行 `akdp-images/v1`（`images-*`）继续作为稳定干员图片权威通道并引入算法敏捷发布签名（`ADR-0031`），平稳服务至 `2027-07-02` `lts/2.8` EOL；下一代多分组统一美术通道（`artwork-*`）将在后续独立设计与交付。以下正文原样保留为 2026「感谢庆典」窗口的历史裁决档案（原状态为「冻结的临时裁决」，不替代 [`image-baseline-lifecycle-preliminary-memo.md`](image-baseline-lifecycle-preliminary-memo.md)）。
 
 ## 1. 裁决
 
