@@ -88,8 +88,9 @@ jobs:
       - name: Run JSON pipeline
         env:
           FORCE_RUN: ${{ inputs.force || false }}
+          AKDP_SIGNING_KEY: ${{ secrets.AKDP_SIGNING_KEY }}
         run: |
-          args=(--workdir work run --publish)
+          args=(--workdir work run --publish --require-signature)
           if [[ "$FORCE_RUN" == "true" ]]; then args+=(--force); fi
           uv run akdp "${args[@]}"
 
@@ -152,8 +153,9 @@ jobs:
       - name: Run image pipeline
         env:
           FORCE_RUN: ${{ inputs.force || false }}
+          AKDP_SIGNING_KEY: ${{ secrets.AKDP_SIGNING_KEY }}
         run: |
-          args=(--workdir work images-run --allow-inventory-rebuild --publish --excel-dir work/candidate/zh_CN/gamedata/excel)
+          args=(--workdir work images-run --allow-inventory-rebuild --publish --require-signature --excel-dir work/candidate/zh_CN/gamedata/excel)
           if [[ "$FORCE_RUN" == "true" ]]; then args+=(--force); fi
           uv run akdp "${args[@]}"
 

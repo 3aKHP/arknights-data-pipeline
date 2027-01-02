@@ -43,6 +43,19 @@ EXCEL_ASSET = "zh_CN-excel.zip"
 LEVELS_ASSET = "zh_CN-levels.zip"
 STORY_ASSET = "zh_CN.zip"
 MANIFEST_ASSET = "manifest.json"
+SIG_EXTENSION = ".sig"
+
+
+def sig_asset_name(asset_name: str) -> str:
+    """Return the algorithm-neutral detached signature asset filename."""
+    if not asset_name:
+        raise ValueError("asset_name must be non-empty")
+    return f"{asset_name}{SIG_EXTENSION}"
+
+
+MANIFEST_SIG_ASSET = sig_asset_name(MANIFEST_ASSET)
+IMAGE_INDEX_ASSET = "index.json"
+IMAGE_INDEX_SIG_ASSET = sig_asset_name(IMAGE_INDEX_ASSET)
 SQLITE_DATABASE = "zh_CN.sqlite"
 SQLITE_ASSET = SQLITE_DATABASE + ".gz"
 

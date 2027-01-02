@@ -14,6 +14,7 @@ import time
 from pathlib import Path
 
 from . import contract
+from . import signing
 from .package import _sha256
 from .sqlite_artifact import validate_sqlite_descriptor
 
@@ -108,6 +109,8 @@ def publish(
     title_suffix: str,
     dry_run: bool = True,
     revision: int = 1,
+    signing_key_text: str | None = None,
+    require_signature: bool = False,
 ) -> None:
     """Publish dist assets as a single release.
 
@@ -140,7 +143,7 @@ def publish(
     if manifest.get("validation", {}).get("errors") != []:
         raise ValueError("manifest must contain a successful validation result")
     for path in asset_paths:
-        if path.name == contract.MANIFEST_ASSET:
+        if path.name in (contract.MANIFEST_ASSET, contract.MANIFEST_SIG_ASSET):
             continue
         expected = manifest.get("assets", {}).get(path.name, {})
         if expected.get("size") != path.stat().st_size or expected.get("sha256") != _sha256(path):
@@ -156,6 +159,22 @@ def publish(
         tag = f"{TAG_PREFIX}{source_id}"
         title = f"Game Data {title_suffix}"
         mark_latest = True
+
+    key_text = signing.load_signing_key_text(signing_key_text)
+    if key_text is None and require_signature:
+        raise RuntimeError(
+            "release signing is required (--require-signature) but no signing key is configured "
+            f"(set {signing.ENV_SIGNING_KEY} or {signing.ENV_SIGNING_KEY_FILE})"
+        )
+    if key_text is not None:
+        sig_path = signing.sign_file(
+            dist / contract.MANIFEST_ASSET,
+            key_text,
+            tag=tag,
+            asset_name=contract.MANIFEST_ASSET,
+            output_path=dist / contract.MANIFEST_SIG_ASSET,
+        )
+        asset_paths.append(sig_path)
 
     from .release_notes import load_context, render_data, write_preview
     _, body = render_data(manifest, load_context(dist, manifest), repo=DIST_REPO,
