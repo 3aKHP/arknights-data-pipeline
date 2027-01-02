@@ -163,7 +163,7 @@ uv run akdp --workdir <repair-workdir> validate
 初始化或重新建立清单须传入 `--allow-inventory-rebuild`，并在 GitHub-hosted runner
 执行；本机和 self-hosted runner 会在全量下载前退出。扫描不会切换图片 baseline。
 
-图片 baseline 本轮按[2026「感谢庆典」窗口临时裁决](docs/image-baseline-interim-decision-2026-celebration.md)执行：感谢庆典不重切，沿用现有 baseline 与普通 delta；首个 re-baseline 候选窗口顺延至 2027 农历新年，完整生命周期方案在下一候选窗口前形成。[初步评估备忘](docs/image-baseline-lifecycle-preliminary-memo.md)继续保留为评估素材。
+生产图片通道继续维持 `akdp-images/v1`（`images-*`）与现有 baseline / 普通 delta 链，并引入算法敏捷发布签名（关联 prts-mcp `ADR-0031`），平稳服务至 `2027-07-02` `lts/2.8` EOL。原计划于 2027 农历新年窗口激活 `akdp-images/v2`（`images2-*`）及切换生产通道的方案已于 2027-01-02 正式取消（关联 prts-mcp `ADR-0032`）；下一代多分组统一美术通道（`artwork-*`）将在后续独立设计与交付。[2026「感谢庆典」窗口临时裁决](docs/image-baseline-interim-decision-2026-celebration.md)（已标记为 Superseded）与[初步评估备忘](docs/image-baseline-lifecycle-preliminary-memo.md)保留为历史档案。
 
 ## 本地使用
 
@@ -209,10 +209,12 @@ work/
 
 完整声明（含权利人撤下渠道）见 [NOTICE](NOTICE)。
 
-### v2 图片分片准备
+### v2 图片分片（已取消生产激活）
+
+> **状态（2027-01-02）**：生产仓从未发布 `images2-*`，`akdp-images/v2` 生产激活与 2027 农历新年切换已正式取消（关联 prts-mcp `ADR-0032`）。现行生产维持 `akdp-images/v1`（`images-*`）并叠加发布签名，以下说明仅保留为历史代码与实验路径参考；下一代多分组统一美术通道（`artwork-*`）将另行独立设计与交付。
 
 `images-fetch`、`images-package`、`images-run` 可显式传入 `--image-format v2`，默认仍使用 v1。v2 的 baseline 和 delta 共用确定性分片，目标大小为 1 GiB，按实际 ZIP 大小继续拆分；资产数量为索引、构建状态与签名预留位置。单成员无法满足 GitHub 单资产大小限制或资产数量超限时停止打包。`--part-target-bytes` 可调整目标大小，`--rebaseline` 可显式要求完整基线；正常 v2 构建按上游版本的季度轮换 baseline。候选包按版本放在 `images-dist/<versionId>/`，同一候选可校验重跑。
 
 v2 使用独立发布器，`images-publish --execute --image-repo owner/repo` 发布经过校验的版本候选。baseline 完整公开后才发布其哨兵版本；delta 要求 baseline 与前驱已公开且血缘匹配。失败重跑会复核已有资产，公开内容不覆盖，只有成功后才推进本地前驱索引与构建状态。`images-latest-tag --image-format v2 --image-repo owner/repo` 按版本寻找完整 v2 发布。
 
-手工工作流 `Images v2 candidate` 仅允许在 fork 执行，输入匹配游戏版本的数据 Release tag，默认只构建；显式选择 publish 才发布到该 fork。该工作流会下载真实美术 AB，属于大流量任务，应在网络和空间允许时运行。正常生产定时流程仍为 v1，v2 正式激活另行安排。
+手工工作流 `Images v2 candidate` 仅允许在 fork 执行，输入匹配游戏版本的数据 Release tag，默认只构建；显式选择 publish 才发布到该 fork。该工作流会下载真实美术 AB，属于大流量任务，应在网络和空间允许时运行。生产定时流程维持 `akdp-images/v1`，不再执行 v2 生产切换。
